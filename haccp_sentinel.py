@@ -52,6 +52,7 @@ header[data-testid="stHeader"] { background: transparent; }
     border-radius: 4px;
     padding: 12px 14px;
     margin-bottom: 8px;
+    transition: all 0.2s ease;
 }
 .fc-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .fc-name { font-size: 11.5px; font-weight: 900; color: #FFFFFF; letter-spacing: 0.7px; }
@@ -113,6 +114,8 @@ if "haccp_cfg" not in st.session_state:
     st.session_state["haccp_cfg"] = json.loads(json.dumps(DEFAULT_CARTUCCIA))
 if "haccp_log" not in st.session_state:
     st.session_state["haccp_log"] = []
+if "haccp_last_ai_feedback" not in st.session_state:
+    st.session_state["haccp_last_ai_feedback"] = ""
 if "haccp_gemini_key" not in st.session_state:
     try:
         st.session_state["haccp_gemini_key"] = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
@@ -121,7 +124,18 @@ if "haccp_gemini_key" not in st.session_state:
 
 cfg = st.session_state["haccp_cfg"]
 
-# --- 2. TELEMETRIA METEO AMBIENTALE LOCALE (OPEN-METEO) ---
+# --- 2. CALLBACK SINCRONIZZAZIONE IMMEDIATA INPUT MANUALE -> SEMAFORO ---
+def sync_manual_temp(staz_idx):
+    try:
+        staz = st.session_state["haccp_cfg"]["stazioni"][staz_idx]
+        s_id = staz["id"]
+        val = st.session_state[f"num_{s_id}"]
+        staz["temp_attuale"] = round(float(val), 1)
+        staz["rilevato"] = True
+    except Exception:
+        pass
+
+# --- 3. TELEMETRIA METEO AMBIENTALE LOCALE (OPEN-METEO) ---
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_local_ambient_temp(lat_v, lon_v):
     try:
@@ -133,7 +147,7 @@ def get_local_ambient_temp(lat_v, lon_v):
     except Exception:
         return "TELEMETRIA LOCALE ATTIVA"
 
-# --- 3. AUTODISCOVERY MODELLI + MOTORE AI VOCALE & OCR DISPLAY IN RAM ---
+# --- 4. AUTODISCOVERY MODELLI + MOTORE AI VOCALE & OCR DISPLAY IN RAM ---
 def discover_gemini_models(clean_key):
     candidates = []
     for ver in ["v1beta", "v1"]:
@@ -149,7 +163,6 @@ def discover_gemini_models(clean_key):
                             candidates.append((ver, m_name))
         except Exception:
             pass
-    # Fallback prioritari
     for fallback in [("v1beta", "gemini-2.5-flash"), ("v1beta", "gemini-2.5-pro"), ("v1beta", "gemini-flash-latest")]:
         if fallback not in candidates:
             candidates.append(fallback)
@@ -161,14 +174,14 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
         return None, "Chiave Google AI Studio (AIzaSy...) mancante: incollala nel campo qui sopra o nei Secrets di Streamlit."
 
     b64_data = base64.b64encode(media_bytes).decode("utf-8")
-    nomi_stazioni = [f"{s['id']}: {s['nome']}" for s in stazioni_list]
+    nomi_stazioni = [f"{s['id']} -> {s['nome']}" for s in stazioni_list]
     prompt = (
-        "Sei un ispettore HACCP. Ascolta questa nota vocale oppure leggi il display digitale del frigorifero/congelatore nella foto. "
-        f"Abbina le temperature rilevate alle stazioni della struttura: {json.dumps(nomi_stazioni, ensure_ascii=False)}. "
-        "Nota: se l'operatore dice 'meno 19 e 2', il valore è -19.2; se dice 'tre e quattro', il valore è 3.4. "
-        "Aggiorna SOLO le stazioni effettivamente menzionate o visibili nella foto. "
-        "Rispondi SOLO con un JSON valido in questo formato esatto: "
-        "{\"rilevazioni\": [{\"id\": \"S01\", \"temp\": 3.4}]}"
+        "Sei un ispettore HACCP. Ascolta attentamente questa nota vocale oppure leggi il display digitale del frigorifero/congelatore nella foto. "
+        f"Mappa delle stazioni della struttura: {json.dumps(nomi_stazioni, ensure_ascii=False)}. "
+        "Regole di conversione: 'meno 19 e 2' = -19.2; 'tre e quattro' = 3.4; 'meno 21' = -21.0. "
+        "Restituisci SOLO le stazioni effettivamente nominate nell'audio o visibili nella foto (se nella foto c'è un solo display senza nome, abbinalo a S01 o alla stazione più coerente con la temperatura). "
+        "Rispondi ESCLUSIVAMENTE con un JSON valido in questo formato: "
+        "{\"trascrizione\": \"breve sintesi di ciò che hai sentito/letto\", \"rilevazioni\": [{\"id\": \"S01\", \"nome\": \"FRIGO 1\", \"temp\": 3.4}]}"
     )
     payload = {
         "contents": [{
@@ -183,7 +196,7 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
         try:
             url = f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent?key={clean_key}"
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=22) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 raw = data["candidates"][0]["content"]["parts"][0]["text"]
                 clean_j = re.sub(r"```json|```", "", raw).strip()
@@ -195,7 +208,35 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
             err_last = f"{model}: {str(e)}"
     return None, f"Lettura AI non riuscita ({err_last})."
 
-# --- 4. HEADER FLUO CON GEOLOCALIZZAZIONE ---
+def apply_ai_detections(res_json, stazioni_list):
+    rilevazioni = res_json.get("rilevazioni", [])
+    aggiornate = []
+    for item in rilevazioni:
+        target_id = str(item.get("id", "")).strip().upper()
+        target_nome = str(item.get("nome", "")).strip().upper()
+        try:
+            nuova_temp = round(float(str(item.get("temp")).replace(",", ".")), 1)
+        except Exception:
+            continue
+
+        matched_staz = None
+        for s in stazioni_list:
+            if s["id"].upper() == target_id:
+                matched_staz = s
+                break
+        if matched_staz is None and target_nome:
+            for s in stazioni_list:
+                if target_nome in s["nome"].upper() or any(w in s["nome"].upper() for w in target_nome.split() if len(w) > 3):
+                    matched_staz = s
+                    break
+        if matched_staz is not None:
+            matched_staz["temp_attuale"] = nuova_temp
+            matched_staz["rilevato"] = True
+            st.session_state[f"num_{matched_staz['id']}"] = nuova_temp
+            aggiornate.append(f"{matched_staz['nome']} → {nuova_temp:+.1f}°C")
+    return aggiornate
+
+# --- 5. HEADER FLUO CON GEOLOCALIZZAZIONE ---
 MESI_IT = ["GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
 GIORNI_IT = ["LUNEDÌ", "MARTEDÌ", "MERCOLEDÌ", "GIOVEDÌ", "VENERDÌ", "SABATO", "DOMENICA"]
 oggi_dt = datetime.now()
@@ -251,15 +292,13 @@ with tab_giro:
             if st.button("⚡ ELABORA CLIP VOCALE E COMPILA GRIGLIA", use_container_width=True):
                 with st.spinner("🤖 Analisi vocale in RAM..."):
                     res, err = analyze_haccp_media_in_ram(audio_clip.getvalue(), "audio/wav", st.session_state["haccp_gemini_key"], cfg["stazioni"])
-                if res and "rilevazioni" in res:
-                    agg = 0
-                    for item in res["rilevazioni"]:
-                        for s in cfg["stazioni"]:
-                            if s["id"] == item.get("id"):
-                                s["temp_attuale"] = float(item["temp"])
-                                s["rilevato"] = True
-                                agg += 1
-                    st.toast(f"✅ Aggiornate {agg} stazioni dalla nota vocale!")
+                if res:
+                    trasc = res.get("trascrizione", "")
+                    aggiornate = apply_ai_detections(res, cfg["stazioni"])
+                    if aggiornate:
+                        st.session_state["haccp_last_ai_feedback"] = f"✅ RILEVATO ({trasc}): " + " | ".join(aggiornate)
+                    else:
+                        st.session_state["haccp_last_ai_feedback"] = f"⚠️ Audio trascritto ('{trasc}'), ma nessuna stazione riconosciuta. Nomina il frigo/congelatore e i gradi."
                     st.rerun()
                 else:
                     st.warning(err)
@@ -270,53 +309,72 @@ with tab_giro:
             if st.button("👁️ LEGGI DISPLAY LED CON VISION AI", use_container_width=True):
                 with st.spinner("👁️ Lettura ottica display LED in RAM..."):
                     res, err = analyze_haccp_media_in_ram(cam_led.getvalue(), "image/jpeg", st.session_state["haccp_gemini_key"], cfg["stazioni"])
-                if res and "rilevazioni" in res:
-                    for item in res["rilevazioni"]:
-                        for s in cfg["stazioni"]:
-                            if s["id"] == item.get("id"):
-                                s["temp_attuale"] = float(item["temp"])
-                                s["rilevato"] = True
-                    st.toast("✅ Temperatura letta dal display LED!")
+                if res:
+                    trasc = res.get("trascrizione", "")
+                    aggiornate = apply_ai_detections(res, cfg["stazioni"])
+                    if aggiornate:
+                        st.session_state["haccp_last_ai_feedback"] = f"✅ DISPLAY LED ({trasc}): " + " | ".join(aggiornate)
+                    else:
+                        st.session_state["haccp_last_ai_feedback"] = f"⚠️ Foto analizzata ('{trasc}'), ma valore non associato."
                     st.rerun()
                 else:
                     st.warning(err)
 
-    st.markdown("##### ❄️ SEMAFORO STAZIONI DEL FREDDO (TOCCA PER CORREGGERE AL DECIMALE)")
+    if st.session_state["haccp_last_ai_feedback"]:
+        st.info(st.session_state["haccp_last_ai_feedback"])
+
+    st.markdown("##### ❄️ SEMAFORO STAZIONI DEL FREDDO (TOCCA + / - O INSERISCI AL DECIMALE)")
     anomalie_attive = []
     cols_grid = st.columns(3)
     for idx, s in enumerate(cfg["stazioni"]):
-        t_val = float(s["temp_attuale"])
-        in_range = (float(s["min_c"]) <= t_val <= float(s["max_c"]))
+        try:
+            t_val = round(float(s.get("temp_attuale", 0.0)), 1)
+            min_v = float(s.get("min_c", 0.0))
+            max_v = float(s.get("max_c", 4.0))
+        except Exception:
+            t_val, min_v, max_v = 0.0, 0.0, 4.0
+
+        in_range = (min_v <= t_val <= max_v)
         if in_range:
-            b_col = "#38BDF8" if s["tipo"] == "NEGATIVO" else "#10B981"
+            b_col = "#38BDF8" if str(s.get("tipo", "")).upper() == "NEGATIVO" else "#10B981"
             stato_txt = "✔ IN SOGLIA NOMINALE"
+            bg_card = "#101319"
         else:
             b_col = "#EF4444"
             stato_txt = "🚨 FUORI SOGLIA · VERIFICARE"
-            anomalie_attive.append(f"{s['nome']} ({t_val:+.1f}°C)")
+            bg_card = "#240C10"
+            anomalie_attive.append(f"{s['nome']} ({t_val:+.1f}°C · limite {min_v:+.0f}°/{max_v:+.0f}°C)")
 
         with cols_grid[idx % 3]:
             st.markdown(f"""
-            <div class="fridge-card" style="border-left: 5px solid {b_col}; border-top: 1px solid {b_col}; box-shadow: inset 0 0 18px rgba(0,0,0,0.6);">
+            <div class="fridge-card" style="background-color:{bg_card}; border-left: 5px solid {b_col}; border-top: 1px solid {b_col}; box-shadow: inset 0 0 18px rgba(0,0,0,0.55);">
                 <div class="fc-top">
                     <span class="fc-name">{s['nome']}</span>
-                    <span class="fc-range">[{s['min_c']:+.0f}° / {s['max_c']:+.0f}°C]</span>
+                    <span class="fc-range">[{min_v:+.0f}° / {max_v:+.0f}°C]</span>
                 </div>
                 <div class="fc-temp" style="color:{b_col};">{t_val:+.1f} °C</div>
                 <span class="fc-badge" style="background:{b_col}22; color:{b_col}; border:1px solid {b_col};">{stato_txt}</span>
             </div>
             """, unsafe_allow_html=True)
-            nuova_t = st.number_input(
-                f"Regola {s['id']}", min_value=-40.0, max_value=30.0, value=t_val, step=0.1, format="%.1f",
-                key=f"num_{s['id']}", label_visibility="collapsed"
+
+            if f"num_{s['id']}" not in st.session_state:
+                st.session_state[f"num_{s['id']}"] = t_val
+
+            st.number_input(
+                f"Regola {s['id']}",
+                min_value=-40.0,
+                max_value=30.0,
+                step=0.1,
+                format="%.1f",
+                key=f"num_{s['id']}",
+                on_change=sync_manual_temp,
+                args=(idx,),
+                label_visibility="collapsed"
             )
-            if nuova_t != t_val:
-                s["temp_attuale"] = round(nuova_t, 1)
-                st.rerun()
 
     nota_corr = ""
     if anomalie_attive:
-        st.error(f"🚨 ANOMALIE RILEVATE: {', '.join(anomalie_attive)}")
+        st.error(f"🚨 ALLARME TERMICO ATTIVO: {' | '.join(anomalie_attive)}")
         nota_corr = st.text_input("🛠️ Azione Correttiva Obbligatoria (es. Sbrinamento in corso / Guarnizione controllata):", value="Sbrinamento automatico in corso, ricontrollo tra 30 min")
 
     if st.button("🔏 FIRMA CON PIN E REGISTRA GIRO CELLE NEL REGISTRO ASL", use_container_width=True):
@@ -400,6 +458,11 @@ with tab_cfg:
     )
     if not ed_staz.equals(df_staz):
         cfg["stazioni"] = ed_staz.to_dict("records")
+        for s in cfg["stazioni"]:
+            try:
+                st.session_state[f"num_{s['id']}"] = round(float(s["temp_attuale"]), 1)
+            except Exception:
+                pass
         st.rerun()
 
     c_exp1, c_exp2 = st.columns(2)
@@ -413,6 +476,8 @@ with tab_cfg:
                 loaded_c = json.loads(up_cart.getvalue().decode("utf-8"))
                 if isinstance(loaded_c, dict) and "stazioni" in loaded_c:
                     st.session_state["haccp_cfg"] = loaded_c
+                    for s in loaded_c["stazioni"]:
+                        st.session_state[f"num_{s['id']}"] = round(float(s["temp_attuale"]), 1)
                     st.toast("✅ Cartuccia struttura caricata!")
                     st.rerun()
             except Exception:
