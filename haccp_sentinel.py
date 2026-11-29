@@ -133,11 +133,32 @@ def get_local_ambient_temp(lat_v, lon_v):
     except Exception:
         return "TELEMETRIA LOCALE ATTIVA"
 
-# --- 3. MOTORE AI VOCALE MULTI-CLIP & OCR DISPLAY IN RAM ---
+# --- 3. AUTODISCOVERY MODELLI + MOTORE AI VOCALE & OCR DISPLAY IN RAM ---
+def discover_gemini_models(clean_key):
+    candidates = []
+    for ver in ["v1beta", "v1"]:
+        try:
+            url = f"https://generativelanguage.googleapis.com/{ver}/models?key={clean_key}"
+            req = urllib.request.Request(url, headers={"User-Agent": "BEMASK-HACCP/1.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                models = json.loads(resp.read().decode("utf-8")).get("models", [])
+                for m in models:
+                    if "generateContent" in m.get("supportedGenerationMethods", []):
+                        m_name = m.get("name", "").replace("models/", "")
+                        if "flash" in m_name.lower() or "pro" in m_name.lower():
+                            candidates.append((ver, m_name))
+        except Exception:
+            pass
+    # Fallback prioritari
+    for fallback in [("v1beta", "gemini-2.5-flash"), ("v1beta", "gemini-2.5-pro"), ("v1beta", "gemini-flash-latest")]:
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return candidates
+
 def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
     clean_key = str(api_key).strip()
     if len(clean_key) < 15:
-        return None, "Chiave Google AI Studio (AIzaSy...) mancante: inseriscila nei Secrets di Streamlit o nella Tab 3 (Configura Struttura)."
+        return None, "Chiave Google AI Studio (AIzaSy...) mancante: incollala nel campo qui sopra o nei Secrets di Streamlit."
 
     b64_data = base64.b64encode(media_bytes).decode("utf-8")
     nomi_stazioni = [f"{s['id']}: {s['nome']}" for s in stazioni_list]
@@ -158,11 +179,11 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
         }]
     }
     err_last = ""
-    for ver, model in [("v1beta", "gemini-2.5-flash"), ("v1beta", "gemini-2.0-flash"), ("v1", "gemini-2.0-flash")]:
+    for ver, model in discover_gemini_models(clean_key):
         try:
             url = f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent?key={clean_key}"
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=18) as resp:
+            with urllib.request.urlopen(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 raw = data["candidates"][0]["content"]["parts"][0]["text"]
                 clean_j = re.sub(r"```json|```", "", raw).strip()
@@ -171,7 +192,7 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
                     clean_j = m.group(0)
                 return json.loads(clean_j), None
         except Exception as e:
-            err_last = str(e)
+            err_last = f"{model}: {str(e)}"
     return None, f"Lettura AI non riuscita ({err_last})."
 
 # --- 4. HEADER FLUO CON GEOLOCALIZZAZIONE ---
@@ -205,6 +226,12 @@ tab_giro, tab_registro, tab_cfg = st.tabs([
 # TAB 1: GIRO CELLE CON VOCE MULTI-CLIP, FOTO POSTERIORE DISPLAY & SEMAFORO
 # ==============================================================================
 with tab_giro:
+    if not st.session_state["haccp_gemini_key"]:
+        key_inline = st.text_input("🔑 Incolla qui la chiave Google AI Studio (AIzaSy...) e premi Invio sulla tastiera:", type="password", key="inline_key_input")
+        if key_inline.strip():
+            st.session_state["haccp_gemini_key"] = key_inline.strip()
+            st.rerun()
+
     top_t1, top_t2, top_t3 = st.columns([1.2, 1.2, 1.6])
     turno_sel = top_t1.selectbox("⏱️ Turno Normativo:", ["☀️ MATTINA · APERTURA", "🌙 SERA · CHIUSURA"])
     pin_op = top_t2.text_input("🔑 PIN Operatore (4 cifre):", type="password", placeholder="••••", max_chars=4)
