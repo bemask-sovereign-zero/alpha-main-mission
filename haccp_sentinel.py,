@@ -1,0 +1,379 @@
+import json
+import re
+import urllib.request
+from datetime import datetime, timedelta
+import streamlit as st
+import pandas as pd
+
+# ==============================================================================
+# BEMASK - H.A.C.C.P. SENTINEL // THERMAL BIOSENSOR & ASL REGISTER POD
+# CONCEIVED, DIRECTED & ENGINEERED BY ENRICO BRAGLIA
+# ==============================================================================
+
+st.set_page_config(
+    page_title="BEMASK - HACCP SENTINEL",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;700;800;900&family=Share+Tech+Mono&display=swap');
+
+.stApp {
+    background-color: #080A0F;
+    background-image: radial-gradient(circle at 50% 15%, rgba(6, 182, 212, 0.09) 0%, #080A0F 72%);
+    color: #F8FAFC;
+    font-family: 'Orbitron', sans-serif;
+}
+header[data-testid="stHeader"] { background: transparent; }
+.block-container { padding-top: 0.8rem; max-width: 96% !important; }
+
+.haccp-header {
+    background: linear-gradient(90deg, #0D121A 0%, #102530 50%, #0D121A 100%);
+    border: 1px solid #38BDF8;
+    border-left: 6px solid #F59E0B;
+    padding: 12px 18px;
+    border-radius: 3px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.16);
+}
+.h-title { font-size: 18px; font-weight: 900; color: #FFFFFF; letter-spacing: 1.4px; }
+.h-sub { font-size: 10.5px; color: #38BDF8; font-family: 'Share Tech Mono', monospace; margin-top: 3px; }
+
+.fridge-card {
+    background-color: #101319;
+    border: 1px solid #263244;
+    border-radius: 4px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+}
+.fc-top { display: flex; justify-content: space-between; align-items: center; }
+.fc-name { font-size: 12px; font-weight: 900; color: #FFFFFF; letter-spacing: 0.8px; }
+.fc-range { font-size: 9.5px; font-family: 'Share Tech Mono', monospace; color: #94A3B8; }
+.fc-temp { font-size: 24px; font-weight: 900; margin: 6px 0 4px 0; font-family: 'Share Tech Mono', monospace; }
+.fc-badge { font-size: 9.5px; font-weight: 800; font-family: 'Share Tech Mono', monospace; padding: 2px 7px; border-radius: 2px; display: inline-block; }
+
+.kpi-box {
+    background-color: #101319;
+    border: 1px solid #263244;
+    border-left: 4px solid #F59E0B;
+    padding: 11px 14px;
+    border-radius: 3px;
+    margin-bottom: 10px;
+}
+.kpi-lbl { font-size: 9.5px; color: #94A3B8; font-family: 'Share Tech Mono', monospace; }
+.kpi-val { font-size: 20px; font-weight: 900; color: #FFFFFF; margin-top: 3px; }
+
+div.stButton > button {
+    background-color: #121923 !important;
+    color: #F8FAFC !important;
+    border: 1px solid #38BDF8 !important;
+    font-family: 'Orbitron', sans-serif !important;
+    font-size: 10.5px !important;
+    font-weight: 800 !important;
+    min-height: 42px !important;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.14) !important;
+}
+div.stButton > button:hover {
+    border-color: #F59E0B !important;
+    color: #F59E0B !important;
+}
+</style>
+""", unsafe_allow_html=True)
+
+# --- 1. CARTUCCIA OPERATIVA DEFAULT (RELAIS TORRE DI SAN GIOVANNI · COLLEVALENZA) ---
+DEFAULT_CARTUCCIA = {
+    "struttura_nome": "RELAIS TORRE DI SAN GIOVANNI",
+    "localita": "COLLEVALENZA · TODI (PG)",
+    "lat": 42.749,
+    "lon": 12.404,
+    "ciclo_giorni": 14,
+    "operatori": {
+        "1024": "ROSARY (DIREZIONE)",
+        "2048": "CHEF CUCINA",
+        "3096": "OPERATORE SALA / BAR"
+    },
+    "stazioni": [
+        {"id": "S01", "nome": "FRIGO 1 · CUCINA PRINCIPALE", "tipo": "POSITIVO", "min_c": 0.0, "max_c": 4.0, "temp_attuale": 3.4, "rilevato": True},
+        {"id": "S02", "nome": "FRIGO 2 · ANTIPASTI & FRESCHI", "tipo": "POSITIVO", "min_c": 0.0, "max_c": 4.0, "temp_attuale": 3.8, "rilevato": True},
+        {"id": "S03", "nome": "CELLA POSITIVA · CARNI & LATTICINI", "tipo": "POSITIVO", "min_c": 0.0, "max_c": 4.0, "temp_attuale": 2.9, "rilevato": True},
+        {"id": "S04", "nome": "CONGELATORE 1 · NEGATIVO", "tipo": "NEGATIVO", "min_c": -24.0, "max_c": -15.0, "temp_attuale": -19.2, "rilevato": True},
+        {"id": "S05", "nome": "ABBATTITORE · CICLO NEGATIVO", "tipo": "NEGATIVO", "min_c": -25.0, "max_c": -18.0, "temp_attuale": -20.5, "rilevato": True},
+        {"id": "S06", "nome": "VETRINA BIBITE & CANTINA BAR", "tipo": "CANTINA", "min_c": 4.0, "max_c": 14.0, "temp_attuale": 8.0, "rilevato": True},
+    ]
+}
+
+if "haccp_cfg" not in st.session_state:
+    st.session_state["haccp_cfg"] = json.loads(json.dumps(DEFAULT_CARTUCCIA))
+if "haccp_log" not in st.session_state:
+    st.session_state["haccp_log"] = []
+if "haccp_gemini_key" not in st.session_state:
+    try:
+        st.session_state["haccp_gemini_key"] = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        st.session_state["haccp_gemini_key"] = ""
+
+cfg = st.session_state["haccp_cfg"]
+
+# --- 2. MOTORE AI VOCALE MULTI-CLIP & OCR DISPLAY IN RAM ---
+def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
+    clean_key = str(api_key).strip()
+    if len(clean_key) < 15:
+        return None, "Inserisci la chiave Google AI Studio (AIzaSy...) nella scheda Configura o usa la griglia rapida."
+
+    import base64
+    b64_data = base64.b64encode(media_bytes).decode("utf-8")
+    nomi_stazioni = [f"{s['id']}: {s['nome']}" for s in stazioni_list]
+    prompt = (
+        "Sei un ispettore HACCP. Ascolta questa nota vocale oppure leggi il display digitale del frigorifero/congelatore nella foto. "
+        f"Abbina le temperature rilevate alle stazioni della struttura: {json.dumps(nomi_stazioni, ensure_ascii=False)}. "
+        "Nota: se l'operatore dice 'meno 19 e 2', il valore è -19.2. Aggiorna SOLO le stazioni effettivamente menzionate o visibili. "
+        "Rispondi SOLO con un JSON valido in questo formato esatto: "
+        "{\"rilevazioni\": [{\"id\": \"S01\", \"temp\": 3.4}]}"
+    )
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime_type, "data": b64_data}}
+            ]
+        }]
+    }
+    for ver, model in [("v1beta", "gemini-2.5-flash"), ("v1beta", "gemini-2.0-flash")]:
+        try:
+            url = f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent?key={clean_key}"
+            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                raw = data["candidates"][0]["content"]["parts"][0]["text"]
+                clean_j = re.sub(r"```json|```", "", raw).strip()
+                m = re.search(r"\{.*\}", clean_j, re.DOTALL)
+                if m:
+                    clean_j = m.group(0)
+                return json.loads(clean_j), None
+        except Exception as e:
+            err_last = str(e)
+    return None, f"Lettura AI non riuscita: {err_last}"
+
+# --- 3. HEADER FLUO CON GEOLOCALIZZAZIONE ---
+oggi_str = datetime.now().strftime("%d/%m/%Y · %H:%M")
+st.markdown(f"""
+<div class="haccp-header">
+    <div>
+        <div class="h-title">◈ {cfg['struttura_nome']} // HACCP SENTINEL</div>
+        <div class="h-sub">
+            STAZIONE: <strong style="color:#10B981;">{cfg['localita']}</strong> ({cfg['lat']:.3f}°N · {cfg['lon']:.3f}°E) | REG. CE 852/2004 · ZERO-TRUST RAM
+        </div>
+    </div>
+    <div style="font-family:'Share Tech Mono', monospace; font-size:13px; color:#F59E0B; font-weight:900;">
+        {oggi_str}
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+tab_giro, tab_registro, tab_cfg = st.tabs([
+    "🎙️ 1. GIRO CELLE LIVE (VOCE MULTI-CLIP · FOTO · SEMAFORO)",
+    "📋 2. REGISTRO & STAMPA UFFICIALE ASL (CICLO 14/30 GG)",
+    "⚙️ 3. CARTUCCIA STRUTTURA (PERSONALIZZA MACCHINE & PIN)"
+])
+
+# ==============================================================================
+# TAB 1: GIRO CELLE CON VOCE MULTI-CLIP, FOTO DISPLAY & GRIGLIA SEMAFORO
+# ==============================================================================
+with tab_giro:
+    top_t1, top_t2, top_t3 = st.columns([1.2, 1.2, 1.6])
+    turno_sel = top_t1.selectbox("⏱️ Turno Normativo:", ["☀️ MATTINA · APERTURA", "🌙 SERA · CHIUSURA"])
+    pin_op = top_t2.text_input("🔑 PIN Operatore (4 cifre):", type="password", placeholder="••••", max_chars=4)
+    operatore_nome = cfg["operatori"].get(pin_op.strip(), "OPERATORE NON IDENTIFICATO")
+    badge_op_col = "#10B981" if pin_op.strip() in cfg["operatori"] else "#F59E0B"
+    top_t3.markdown(f"""
+    <div class="kpi-box" style="border-left-color:{badge_op_col}; padding:8px 12px; margin-top:4px;">
+        <div class="kpi-lbl">FIRMATARIO TURNO</div>
+        <div class="kpi-val" style="font-size:14px; color:{badge_op_col};">{operatore_nome}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Pannello cattura rapida: Nota Vocale Multi-Clip + Foto Display LED
+    m_c1, m_c2 = st.columns(2)
+    with m_c1:
+        audio_clip = st.audio_input("🎙️ NOTA VOCALE MULTI-CLIP (Detta le temperature camminando)")
+        if audio_clip is not None:
+            if st.button("⚡ ELABORA CLIP VOCALE E COMPILA GRIGLIA", use_container_width=True):
+                res, err = analyze_haccp_media_in_ram(audio_clip.getvalue(), "audio/wav", st.session_state["haccp_gemini_key"], cfg["stazioni"])
+                if res and "rilevazioni" in res:
+                    agg = 0
+                    for item in res["rilevazioni"]:
+                        for s in cfg["stazioni"]:
+                            if s["id"] == item.get("id"):
+                                s["temp_attuale"] = float(item["temp"])
+                                s["rilevato"] = True
+                                agg += 1
+                    st.toast(f"✅ Aggiornate {agg} stazioni dalla nota vocale!")
+                    st.rerun()
+                else:
+                    st.warning(err)
+
+    with m_c2:
+        cam_led = st.camera_input("📸 FOTO DISPLAY FRIGO / ABBATTITORE (OCR LED)")
+        if cam_led is not None:
+            if st.button("👁️ LEGGI DISPLAY LED CON VISION AI", use_container_width=True):
+                res, err = analyze_haccp_media_in_ram(cam_led.getvalue(), "image/jpeg", st.session_state["haccp_gemini_key"], cfg["stazioni"])
+                if res and "rilevazioni" in res:
+                    for item in res["rilevazioni"]:
+                        for s in cfg["stazioni"]:
+                            if s["id"] == item.get("id"):
+                                s["temp_attuale"] = float(item["temp"])
+                                s["rilevato"] = True
+                    st.toast("✅ Temperatura letta dal display LED!")
+                    st.rerun()
+                else:
+                    st.warning(err)
+
+    st.markdown("##### ❄️ SEMAFORO STAZIONI DEL FREDDO (TOCCA PER CORREGGERE AL DECIMALE)")
+    anomalie_attive = []
+    cols_grid = st.columns(3)
+    for idx, s in enumerate(cfg["stazioni"]):
+        t_val = float(s["temp_attuale"])
+        in_range = (float(s["min_c"]) <= t_val <= float(s["max_c"]))
+        if in_range:
+            b_col = "#38BDF8" if s["tipo"] == "NEGATIVO" else "#10B981"
+            stato_txt = "✔ IN SOGLIA NOMINALE"
+        else:
+            b_col = "#EF4444"
+            stato_txt = "🚨 FUORI SOGLIA · VERIFICARE"
+            anomalie_attive.append(f"{s['nome']} ({t_val:+.1f}°C)")
+
+        with cols_grid[idx % 3]:
+            st.markdown(f"""
+            <div class="fridge-card" style="border-left: 5px solid {b_col}; border-top: 1px solid {b_col}; box-shadow: inset 0 0 18px rgba(0,0,0,0.6);">
+                <div class="fc-top">
+                    <span class="fc-name">{s['nome']}</span>
+                    <span class="fc-range">[{s['min_c']:+.0f}° / {s['max_c']:+.0f}°C]</span>
+                </div>
+                <div class="fc-temp" style="color:{b_col};">{t_val:+.1f} °C</div>
+                <span class="fc-badge" style="background:{b_col}22; color:{b_col}; border:1px solid {b_col};">{stato_txt}</span>
+            </div>
+            """, unsafe_allow_html=True)
+            nuova_t = st.number_input(
+                f"Regola {s['id']}", min_value=-40.0, max_value=30.0, value=t_val, step=0.1, format="%.1f",
+                key=f"num_{s['id']}", label_visibility="collapsed"
+            )
+            if nuova_t != t_val:
+                s["temp_attuale"] = round(nuova_t, 1)
+                st.rerun()
+
+    nota_corr = ""
+    if anomalie_attive:
+        st.error(f"🚨 ANOMALIE RILEVATE: {', '.join(anomalie_attive)}")
+        nota_corr = st.text_input("🛠️ Azione Correttiva Obbligatoria (es. Sbrinamento in corso / Guarnizione controllata):", value="Sbrinamento automatico in corso, ricontrollo tra 30 min")
+
+    if st.button("🔏 FIRMA CON PIN E REGISTRA GIRO CELLE NEL REGISTRO ASL", use_container_width=True):
+        if pin_op.strip() not in cfg["operatori"]:
+            st.error("Inserisci un PIN Operatore valido (es. 1024, 2048 o 3096) prima di firmare.")
+        else:
+            record = {
+                "data": datetime.now().strftime("%Y-%m-%d"),
+                "ora": datetime.now().strftime("%H:%M"),
+                "turno": turno_sel,
+                "operatore": operatore_nome,
+                "esito": "ALERT" if anomalie_attive else "OK",
+                "azione_correttiva": nota_corr if anomalie_attive else "Nessuna",
+                "dettaglio": {s["nome"]: s["temp_attuale"] for s in cfg["stazioni"]}
+            }
+            st.session_state["haccp_log"].append(record)
+            st.success(f"✅ Giro Celle ({turno_sel}) firmato da {operatore_nome} e archiviato!")
+
+# ==============================================================================
+# TAB 2: REGISTRO STORICO & STAMPA UFFICIALE A4 PER L'ASL
+# ==============================================================================
+with tab_registro:
+    giorni_registrati = len(set(r["data"] for r in st.session_state["haccp_log"]))
+    ciclo_max = int(cfg.get("ciclo_giorni", 14))
+    if giorni_registrati >= ciclo_max - 2 and giorni_registrati > 0:
+        st.warning(f"⚠️ FINESTRA {ciclo_max} GIORNI QUASI COMPLETA ({giorni_registrati}/{ciclo_max} gg): scarica e stampa il Registro Ufficiale ASL!")
+
+    r_c1, r_c2 = st.columns(2)
+    with r_c1:
+        log_json = json.dumps(st.session_state["haccp_log"], indent=2, ensure_ascii=False)
+        st.download_button("💾 SALVA STORICO LOCALE (.JSON)", log_json, file_name=f"haccp_log_{datetime.now().strftime('%Y%m%d')}.json", mime="application/json", use_container_width=True)
+    with r_c2:
+        # Generazione Foglio Stampa Ufficiale ASL (.HTML pronto per Ctrl+P -> PDF/Carta)
+        righe_html = ""
+        for r in st.session_state["haccp_log"]:
+            det_str = " | ".join([f"{k}: <b>{v:+.1f}°C</b>" for k, v in r["dettaglio"].items()])
+            col_es = "#b91c1c" if r["esito"] == "ALERT" else "#047857"
+            righe_html += f"<tr><td>{r['data']} {r['ora']}</td><td>{r['turno']}</td><td>{det_str}</td><td style='color:{col_es};font-weight:bold;'>{r['esito']} ({r['azione_correttiva']})</td><td>{r['operatore']}</td></tr>"
+        if not righe_html:
+            det_now = " | ".join([f"{s['nome']}: <b>{s['temp_attuale']:+.1f}°C</b>" for s in cfg["stazioni"]])
+            righe_html = f"<tr><td>{datetime.now().strftime('%Y-%m-%d %H:%M')}</td><td>ANTEPRIMA CORRENTE</td><td>{det_now}</td><td>OK</td><td>{cfg['operatori'].get('1024','DIREZIONE')}</td></tr>"
+
+        html_asl = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Registro HACCP - {cfg['struttura_nome']}</title>
+        <style>body{{font-family:Arial,sans-serif;padding:24px;color:#111}}h2{{margin-bottom:4px}}table{{width:100%;border-collapse:collapse;margin-top:16px;font-size:12px}}th,td{{border:1px solid #333;padding:8px;text-align:left}}th{{background:#eee}}</style></head>
+        <body><h2>REGISTRO AUTOCONTROLLO TEMPERATURE HACCP (REG. CE 852/2004)</h2>
+        <div><strong>Struttura:</strong> {cfg['struttura_nome']} — {cfg['localita']} | <strong>Ciclo Registro:</strong> {ciclo_max} Giorni</div>
+        <table><thead><tr><th>Data / Ora</th><th>Turno</th><th>Rilevazioni Stazioni del Freddo</th><th>Esito / Azioni Correttive</th><th>Firma PIN Operatore</th></tr></thead>
+        <tbody>{righe_html}</tbody></table><p style="margin-top:24px;font-size:11px;color:#555;">Documento generato da BEMASK Sovereign Zero // Enrico Braglia</p></body></html>"""
+
+        st.download_button("🖨️ GENERA FOGLIO UFFICIALE ASL (.HTML STAMPA A4)", html_asl, file_name=f"Registro_ASL_{cfg['struttura_nome'].replace(' ','_')}.html", mime="text/html", use_container_width=True)
+
+    if st.session_state["haccp_log"]:
+        st.dataframe(pd.DataFrame(st.session_state["haccp_log"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("Nessun giro celle ancora firmato in questa sessione. Vai nella Tab 1, inserisci il PIN (es. 1024) e firma il primo turno!")
+
+# ==============================================================================
+# TAB 3: CONFIGURATORE CARTUCCIA STRUTTURA (DAL VIVO CON IL CLIENTE)
+# ==============================================================================
+with tab_cfg:
+    st.markdown("##### ⚙️ CONFIGURA REALTÀ OPERATIVA DELLA STRUTTURA")
+    g1, g2, g3 = st.columns([1.8, 1.5, 0.7])
+    cfg["struttura_nome"] = g1.text_input("Nome Struttura:", value=cfg["struttura_nome"])
+    cfg["localita"] = g2.text_input("Località / Comune:", value=cfg["localita"])
+    cfg["ciclo_giorni"] = g3.selectbox("Ciclo Registro (gg):", [14, 30], index=0 if cfg["ciclo_giorni"] == 14 else 1)
+
+    st.session_state["haccp_gemini_key"] = st.text_input("🤖 Chiave Google AI Studio (AIzaSy...) per Voce & Foto LED:", value=st.session_state["haccp_gemini_key"], type="password")
+
+    st.markdown("**Mappa Stazioni del Freddo (aggiungi o rinomina i frigoriferi/congelatori del cliente):**")
+    df_staz = pd.DataFrame(cfg["stazioni"])
+    ed_staz = st.data_editor(
+        df_staz, num_rows="dynamic", use_container_width=True, hide_index=True,
+        column_config={
+            "id": st.column_config.TextColumn("ID", width="small"),
+            "nome": st.column_config.TextColumn("NOME MACCHINA / CELLA", width="large"),
+            "tipo": st.column_config.SelectboxColumn("REGIME", options=["POSITIVO", "NEGATIVO", "CANTINA"]),
+            "min_c": st.column_config.NumberColumn("MIN (°C)", format="%.1f"),
+            "max_c": st.column_config.NumberColumn("MAX (°C)", format="%.1f"),
+            "temp_attuale": st.column_config.NumberColumn("TEMP ATTUALE", format="%.1f"),
+        },
+        key="editor_cartuccia_haccp"
+    )
+    if not ed_staz.equals(df_staz):
+        cfg["stazioni"] = ed_staz.to_dict("records")
+        st.rerun()
+
+    c_exp1, c_exp2 = st.columns(2)
+    with c_exp1:
+        cart_json = json.dumps(cfg, indent=2, ensure_ascii=False)
+        st.download_button("💾 ESPORTA CARTUCCIA CLIENTE (.JSON)", cart_json, file_name=f"cartuccia_{cfg['struttura_nome'].lower().replace(' ','_')}.json", mime="application/json", use_container_width=True)
+    with c_exp2:
+        up_cart = st.file_uploader("📂 Carica Cartuccia Cliente (.json)", type=["json"], label_visibility="collapsed")
+        if up_cart is not None:
+            try:
+                loaded_c = json.loads(up_cart.getvalue().decode("utf-8"))
+                if isinstance(loaded_c, dict) and "stazioni" in loaded_c:
+                    st.session_state["haccp_cfg"] = loaded_c
+                    st.toast("✅ Cartuccia struttura caricata!")
+                    st.rerun()
+            except Exception:
+                st.error("File Cartuccia non valido.")
+
+st.markdown("""
+<div style="margin-top:24px; padding:10px; border-top:1px solid #263244; text-align:center; font-family:'Share Tech Mono', monospace; font-size:10px; color:#64748B;">
+    ◈ <strong style="color:#F59E0B;">BEMASK SOVEREIGN ARCHITECTURE</strong> · CONCEIVED, DIRECTED & ENGINEERED BY <strong style="color:#E2E8F0;">ENRICO BRAGLIA</strong> · ZERO-TRUST RAM ◈
+</div>
+""", unsafe_allow_html=True)
