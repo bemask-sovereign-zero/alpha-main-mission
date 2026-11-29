@@ -75,10 +75,9 @@ div.stButton > button {
     color: #F8FAFC !important;
     border: 1px solid #38BDF8 !important;
     font-family: 'Share Tech Mono', monospace !important;
-    font-size: 12px !important;
+    font-size: 11.5px !important;
     font-weight: 900 !important;
-    min-height: 44px !important;
-    padding: 2px 4px !important;
+    min-height: 42px !important;
     box-shadow: 0 0 10px rgba(56, 189, 248, 0.14) !important;
 }
 div.stButton > button:hover {
@@ -114,8 +113,6 @@ if "haccp_cfg" not in st.session_state:
     st.session_state["haccp_cfg"] = json.loads(json.dumps(DEFAULT_CARTUCCIA))
 if "haccp_log" not in st.session_state:
     st.session_state["haccp_log"] = []
-if "haccp_last_ai_feedback" not in st.session_state:
-    st.session_state["haccp_last_ai_feedback"] = ""
 if "haccp_gemini_key" not in st.session_state:
     try:
         st.session_state["haccp_gemini_key"] = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
@@ -124,7 +121,16 @@ if "haccp_gemini_key" not in st.session_state:
 
 cfg = st.session_state["haccp_cfg"]
 
-# --- 2. TELEMETRIA METEO AMBIENTALE LOCALE (OPEN-METEO) ---
+# --- 2. SINCRONIZZAZIONE INPUT MANUALE -> SEMAFORO ---
+def on_manual_temp_change(staz_idx):
+    try:
+        staz = st.session_state["haccp_cfg"]["stazioni"][staz_idx]
+        val = st.session_state[f"manual_{staz['id']}"]
+        staz["temp_attuale"] = round(float(val), 1)
+    except Exception:
+        pass
+
+# --- 3. TELEMETRIA METEO AMBIENTALE LOCALE (OPEN-METEO) ---
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_local_ambient_temp(lat_v, lon_v):
     try:
@@ -136,7 +142,7 @@ def get_local_ambient_temp(lat_v, lon_v):
     except Exception:
         return "TELEMETRIA LOCALE ATTIVA"
 
-# --- 3. AUTODISCOVERY MODELLI + MOTORE AI FOTO LED & VOCE ---
+# --- 4. LETTURA DISPLAY LED SINGOLA CELLA DA FOTO ---
 def discover_gemini_models(clean_key):
     candidates = []
     for ver in ["v1beta", "v1"]:
@@ -157,26 +163,21 @@ def discover_gemini_models(clean_key):
             candidates.append(fallback)
     return candidates
 
-def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
+def read_single_display_photo(image_bytes, api_key, station_name):
     clean_key = str(api_key).strip()
     if len(clean_key) < 15:
         return None, "Chiave Google AI Studio (AIzaSy...) mancante."
 
-    b64_data = base64.b64encode(media_bytes).decode("utf-8")
-    nomi_stazioni = [f"{s['id']} -> {s['nome']}" for s in stazioni_list]
+    b64_data = base64.b64encode(image_bytes).decode("utf-8")
     prompt = (
-        "Sei un ispettore HACCP. Leggi il numero sul display digitale nella foto oppure ascolta la nota vocale. "
-        f"Mappa stazioni: {json.dumps(nomi_stazioni, ensure_ascii=False)}. "
-        "REGOLA NUMERI: Se l'operatore dice un numero intero come 'più due' o 'due' o 'meno diciannove', scrivi esattamente 2.0 o -19.0 senza inventare decimali casuali! "
-        "Inserisci i decimali SOLO se pronunciati chiaramente (es. 'due e mezzo' = 2.5, 'tre e quattro' = 3.4). "
-        "Rispondi SOLO con JSON valido: "
-        "{\"trascrizione\": \"sintesi\", \"rilevazioni\": [{\"id\": \"S01\", \"nome\": \"FRIGO 1\", \"temp\": 2.0}]}"
+        f"Leggi il numero esatto della temperatura mostrata sul display digitale del frigorifero/congelatore '{station_name}' in questa foto. "
+        "Rispondi SOLO con un JSON valido nel formato: {\"temp\": 3.4} (usa il segno meno se negativo, es. -19.2)."
     )
     payload = {
         "contents": [{
             "parts": [
                 {"text": prompt},
-                {"inline_data": {"mime_type": mime_type, "data": b64_data}}
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64_data}}
             ]
         }]
     }
@@ -185,45 +186,20 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
         try:
             url = f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent?key={clean_key}"
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=18) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 raw = data["candidates"][0]["content"]["parts"][0]["text"]
                 clean_j = re.sub(r"```json|```", "", raw).strip()
                 m = re.search(r"\{.*\}", clean_j, re.DOTALL)
                 if m:
                     clean_j = m.group(0)
-                return json.loads(clean_j), None
+                parsed = json.loads(clean_j)
+                return round(float(str(parsed["temp"]).replace(",", ".")), 1), None
         except Exception as e:
-            err_last = f"{model}: {str(e)}"
-    return None, f"Lettura AI non riuscita ({err_last})."
+            err_last = str(e)
+    return None, f"Lettura foto non riuscita ({err_last})."
 
-def apply_ai_detections(res_json, stazioni_list):
-    rilevazioni = res_json.get("rilevazioni", [])
-    aggiornate = []
-    for item in rilevazioni:
-        target_id = str(item.get("id", "")).strip().upper()
-        target_nome = str(item.get("nome", "")).strip().upper()
-        try:
-            nuova_temp = round(float(str(item.get("temp")).replace(",", ".")), 1)
-        except Exception:
-            continue
-
-        matched_staz = None
-        for s in stazioni_list:
-            if s["id"].upper() == target_id:
-                matched_staz = s
-                break
-        if matched_staz is None and target_nome:
-            for s in stazioni_list:
-                if target_nome in s["nome"].upper() or any(w in s["nome"].upper() for w in target_nome.split() if len(w) > 3):
-                    matched_staz = s
-                    break
-        if matched_staz is not None:
-            matched_staz["temp_attuale"] = nuova_temp
-            aggiornate.append(f"{matched_staz['nome']} → {nuova_temp:+.1f}°C")
-    return aggiornate
-
-# --- 4. HEADER FLUO CON GEOLOCALIZZAZIONE ---
+# --- 5. HEADER FLUO CON GEOLOCALIZZAZIONE ---
 MESI_IT = ["GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
 GIORNI_IT = ["LUNEDÌ", "MARTEDÌ", "MERCOLEDÌ", "GIOVEDÌ", "VENERDÌ", "SABATO", "DOMENICA"]
 oggi_dt = datetime.now()
@@ -245,17 +221,17 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 tab_giro, tab_registro, tab_cfg = st.tabs([
-    "⚡ 1. GIRO CELLE ONE-TAP (PULSANTI RAPIDI · FOTO · VOCE)",
+    "❄️ 1. GIRO CELLE (INSERIMENTO DIRETTO & FOTO IN OGNI RIQUADRO)",
     "📋 2. REGISTRO & STAMPA UFFICIALE ASL (CICLO 14/30 GG)",
     "⚙️ 3. CARTUCCIA STRUTTURA (PERSONALIZZA MACCHINE & PIN)"
 ])
 
 # ==============================================================================
-# TAB 1: GIRO CELLE ULTRA-SEMPLICE ONE-TAP
+# TAB 1: OGNI RIQUADRO HA IL SUO VALORE A MANO E LA SUA FOTO DEDICATA
 # ==============================================================================
 with tab_giro:
     if not st.session_state["haccp_gemini_key"]:
-        key_inline = st.text_input("🔑 Chiave Google AI Studio (AIzaSy...) opzionale per Foto/Voce:", type="password", key="inline_key_input")
+        key_inline = st.text_input("🔑 Chiave Google AI Studio (AIzaSy...) per leggere le foto dei display:", type="password", key="inline_key_input")
         if key_inline.strip():
             st.session_state["haccp_gemini_key"] = key_inline.strip()
             st.rerun()
@@ -272,22 +248,12 @@ with tab_giro:
     </div>
     """, unsafe_allow_html=True)
 
-    # Pulsantone unico per azzerare tutto sulle temperature nominali con 1 tocco
-    if st.button("✅ TUTTE LE STAZIONI IN TEMPERATURA NOMINALE (RESET RAPIDO)", use_container_width=True):
-        for s in cfg["stazioni"]:
-            nom = float(s.get("nominale_c", round((float(s["min_c"]) + float(s["max_c"])) / 2, 1)))
-            s["temp_attuale"] = nom
-        st.toast("✅ Tutte le celle impostate sui valori nominali!")
-        st.rerun()
-
-    st.markdown("##### ❄️ TOCCA I PULSANTI SOTTO OGNI CELLA PER REGOLARE AL VOLO (NESSUNA TASTIERA)")
     anomalie_attive = []
     cols_grid = st.columns(3)
     for idx, s in enumerate(cfg["stazioni"]):
         t_val = round(float(s.get("temp_attuale", 0.0)), 1)
         min_v = float(s.get("min_c", 0.0))
         max_v = float(s.get("max_c", 4.0))
-        nom_v = float(s.get("nominale_c", round((min_v + max_v) / 2, 1)))
 
         in_range = (min_v <= t_val <= max_v)
         if in_range:
@@ -301,34 +267,50 @@ with tab_giro:
             anomalie_attive.append(f"{s['nome']} ({t_val:+.1f}°C · limite {min_v:+.0f}°/{max_v:+.0f}°C)")
 
         with cols_grid[idx % 3]:
-            st.markdown(f"""
-            <div class="fridge-card" style="background-color:{bg_card}; border-left: 5px solid {b_col}; border-top: 1px solid {b_col}; box-shadow: inset 0 0 18px rgba(0,0,0,0.55);">
-                <div class="fc-top">
-                    <span class="fc-name">{s['nome']}</span>
-                    <span class="fc-range">[{min_v:+.0f}° / {max_v:+.0f}°C]</span>
+            with st.container(border=True):
+                st.markdown(f"""
+                <div class="fridge-card" style="background-color:{bg_card}; border-left: 5px solid {b_col}; border-top: 1px solid {b_col};">
+                    <div class="fc-top">
+                        <span class="fc-name">{s['nome']}</span>
+                        <span class="fc-range">[{min_v:+.0f}° / {max_v:+.0f}°C]</span>
+                    </div>
+                    <div class="fc-temp" style="color:{b_col};">{t_val:+.1f} °C</div>
+                    <span class="fc-badge" style="background:{b_col}22; color:{b_col}; border:1px solid {b_col};">{stato_txt}</span>
                 </div>
-                <div class="fc-temp" style="color:{b_col};">{t_val:+.1f} °C</div>
-                <span class="fc-badge" style="background:{b_col}22; color:{b_col}; border:1px solid {b_col};">{stato_txt}</span>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            # 5 pulsanti larghi touch-friendly sotto ogni frigo
-            b1, b2, b3, b4, b5 = st.columns(5)
-            if b1.button("-1°", key=f"m1_{s['id']}", use_container_width=True):
-                s["temp_attuale"] = round(t_val - 1.0, 1)
-                st.rerun()
-            if b2.button("-0.2", key=f"m02_{s['id']}", use_container_width=True):
-                s["temp_attuale"] = round(t_val - 0.2, 1)
-                st.rerun()
-            if b3.button("🎯 OK", key=f"ok_{s['id']}", use_container_width=True):
-                s["temp_attuale"] = round(nom_v, 1)
-                st.rerun()
-            if b4.button("+0.2", key=f"p02_{s['id']}", use_container_width=True):
-                s["temp_attuale"] = round(t_val + 0.2, 1)
-                st.rerun()
-            if b5.button("+1°", key=f"p1_{s['id']}", use_container_width=True):
-                s["temp_attuale"] = round(t_val + 1.0, 1)
-                st.rerun()
+                if f"manual_{s['id']}" not in st.session_state:
+                    st.session_state[f"manual_{s['id']}"] = t_val
+
+                c_man, c_cam = st.columns([1, 1.2])
+                with c_man:
+                    st.number_input(
+                        "✍️ A mano (°C):",
+                        min_value=-40.0,
+                        max_value=30.0,
+                        step=0.5,
+                        format="%.1f",
+                        key=f"manual_{s['id']}",
+                        on_change=on_manual_temp_change,
+                        args=(idx,)
+                    )
+                with c_cam:
+                    foto_cella = st.file_uploader(
+                        "📸 Foto Display:",
+                        type=["jpg", "jpeg", "png"],
+                        key=f"foto_{s['id']}"
+                    )
+                    if foto_cella is not None:
+                        if st.button("👁️ Leggi Foto", key=f"btn_foto_{s['id']}", use_container_width=True):
+                            with st.spinner("Lettura display..."):
+                                temp_letta, err = read_single_display_photo(foto_cella.getvalue(), st.session_state["haccp_gemini_key"], s["nome"])
+                            if temp_letta is not None:
+                                s["temp_attuale"] = temp_letta
+                                st.session_state[f"manual_{s['id']}"] = temp_letta
+                                st.toast(f"✅ {s['nome']}: {temp_letta:+.1f}°C")
+                                st.rerun()
+                            else:
+                                st.warning(err)
 
     nota_corr = ""
     if anomalie_attive:
@@ -350,31 +332,6 @@ with tab_giro:
             }
             st.session_state["haccp_log"].append(record)
             st.success(f"✅ Giro Celle ({turno_sel}) firmato da {operatore_nome} e archiviato!")
-
-    with st.expander("📸 / 🎙️ OPZIONALE: LEGGI DISPLAY LED DA FOTO O NOTA VOCALE"):
-        m_c1, m_c2 = st.columns(2)
-        with m_c1:
-            cam_led = st.file_uploader("📸 Foto Display Frigo", type=["jpg", "jpeg", "png"], key="cam_led_rear")
-            if cam_led is not None and st.button("👁️ LEGGI DISPLAY DA FOTO", use_container_width=True):
-                res, err = analyze_haccp_media_in_ram(cam_led.getvalue(), "image/jpeg", st.session_state["haccp_gemini_key"], cfg["stazioni"])
-                if res:
-                    agg = apply_ai_detections(res, cfg["stazioni"])
-                    st.session_state["haccp_last_ai_feedback"] = f"✅ FOTO: {', '.join(agg)}" if agg else "⚠️ Numero non rilevato."
-                    st.rerun()
-                else:
-                    st.warning(err)
-        with m_c2:
-            audio_clip = st.audio_input("🎙️ Nota Vocale (es. 'Frigo 1 più due')")
-            if audio_clip is not None and st.button("⚡ ELABORA VOCE", use_container_width=True):
-                res, err = analyze_haccp_media_in_ram(audio_clip.getvalue(), "audio/wav", st.session_state["haccp_gemini_key"], cfg["stazioni"])
-                if res:
-                    agg = apply_ai_detections(res, cfg["stazioni"])
-                    st.session_state["haccp_last_ai_feedback"] = f"✅ VOCE ({res.get('trascrizione','')}): {', '.join(agg)}" if agg else "⚠️ Stazione non riconosciuta."
-                    st.rerun()
-                else:
-                    st.warning(err)
-        if st.session_state["haccp_last_ai_feedback"]:
-            st.info(st.session_state["haccp_last_ai_feedback"])
 
 # ==============================================================================
 # TAB 2: REGISTRO STORICO & STAMPA UFFICIALE A4 PER L'ASL
@@ -411,7 +368,7 @@ with tab_registro:
     if st.session_state["haccp_log"]:
         st.dataframe(pd.DataFrame(st.session_state["haccp_log"]), use_container_width=True, hide_index=True)
     else:
-        st.info("Nessun giro celle ancora firmato in questa sessione. Vai nella Tab 1, inserisci il PIN (es. 1024) e firma il primo turno!")
+        st.info("Nessun giro celle ancora firmato in questa sessione. Inserisci il PIN (es. 1024) e firma il primo turno!")
 
 # ==============================================================================
 # TAB 3: CONFIGURATORE CARTUCCIA STRUTTURA (DAL VIVO CON IL CLIENTE)
@@ -423,7 +380,7 @@ with tab_cfg:
     cfg["localita"] = g2.text_input("Località / Comune:", value=cfg["localita"])
     cfg["ciclo_giorni"] = g3.selectbox("Ciclo Registro (gg):", [14, 30], index=0 if cfg["ciclo_giorni"] == 14 else 1)
 
-    st.session_state["haccp_gemini_key"] = st.text_input("🤖 Chiave Google AI Studio (AIzaSy...) per Voce & Foto LED:", value=st.session_state["haccp_gemini_key"], type="password")
+    st.session_state["haccp_gemini_key"] = st.text_input("🤖 Chiave Google AI Studio (AIzaSy...) per Foto LED:", value=st.session_state["haccp_gemini_key"], type="password")
 
     st.markdown("**Mappa Stazioni del Freddo (aggiungi o rinomina i frigoriferi/congelatori del cliente):**")
     df_staz = pd.DataFrame(cfg["stazioni"])
@@ -442,6 +399,11 @@ with tab_cfg:
     )
     if not ed_staz.equals(df_staz):
         cfg["stazioni"] = ed_staz.to_dict("records")
+        for s in cfg["stazioni"]:
+            try:
+                st.session_state[f"manual_{s['id']}"] = round(float(s["temp_attuale"]), 1)
+            except Exception:
+                pass
         st.rerun()
 
     c_exp1, c_exp2 = st.columns(2)
@@ -455,6 +417,8 @@ with tab_cfg:
                 loaded_c = json.loads(up_cart.getvalue().decode("utf-8"))
                 if isinstance(loaded_c, dict) and "stazioni" in loaded_c:
                     st.session_state["haccp_cfg"] = loaded_c
+                    for s in loaded_c["stazioni"]:
+                        st.session_state[f"manual_{s['id']}"] = round(float(s["temp_attuale"]), 1)
                     st.toast("✅ Cartuccia struttura caricata!")
                     st.rerun()
             except Exception:
