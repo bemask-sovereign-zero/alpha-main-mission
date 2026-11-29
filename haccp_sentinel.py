@@ -1,17 +1,18 @@
 import json
 import re
+import base64
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime
 import streamlit as st
 import pandas as pd
 
 # ==============================================================================
 # BEMASK - H.A.C.C.P. SENTINEL // THERMAL BIOSENSOR & ASL REGISTER POD
-# CONCEIVED, DIRECTED & ENGINEERED BY ENRICO BRAGLIA
+# CONCEIVED, DIRECTED & ENGINEERED BY ENRICO BRAGLIA // SOVEREIGN ZERO RAM
 # ==============================================================================
 
 st.set_page_config(
-    page_title="BEMASK - HACCP SENTINEL",
+    page_title="BEMASK - HACCP SENTINEL // ENRICO BRAGLIA",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -22,7 +23,7 @@ st.markdown("""
 
 .stApp {
     background-color: #080A0F;
-    background-image: radial-gradient(circle at 50% 15%, rgba(6, 182, 212, 0.09) 0%, #080A0F 72%);
+    background-image: radial-gradient(circle at 50% 14%, rgba(6, 182, 212, 0.10) 0%, #080A0F 74%);
     color: #F8FAFC;
     font-family: 'Orbitron', sans-serif;
 }
@@ -33,14 +34,14 @@ header[data-testid="stHeader"] { background: transparent; }
     background: linear-gradient(90deg, #0D121A 0%, #102530 50%, #0D121A 100%);
     border: 1px solid #38BDF8;
     border-left: 6px solid #F59E0B;
-    padding: 12px 18px;
+    padding: 13px 18px;
     border-radius: 3px;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     margin-bottom: 12px;
-    box-shadow: 0 0 24px rgba(56, 189, 248, 0.16);
+    box-shadow: 0 0 26px rgba(56, 189, 248, 0.18);
 }
 .h-title { font-size: 18px; font-weight: 900; color: #FFFFFF; letter-spacing: 1.4px; }
 .h-sub { font-size: 10.5px; color: #38BDF8; font-family: 'Share Tech Mono', monospace; margin-top: 3px; }
@@ -50,12 +51,12 @@ header[data-testid="stHeader"] { background: transparent; }
     border: 1px solid #263244;
     border-radius: 4px;
     padding: 12px 14px;
-    margin-bottom: 10px;
+    margin-bottom: 8px;
 }
-.fc-top { display: flex; justify-content: space-between; align-items: center; }
-.fc-name { font-size: 12px; font-weight: 900; color: #FFFFFF; letter-spacing: 0.8px; }
-.fc-range { font-size: 9.5px; font-family: 'Share Tech Mono', monospace; color: #94A3B8; }
-.fc-temp { font-size: 24px; font-weight: 900; margin: 6px 0 4px 0; font-family: 'Share Tech Mono', monospace; }
+.fc-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.fc-name { font-size: 11.5px; font-weight: 900; color: #FFFFFF; letter-spacing: 0.7px; }
+.fc-range { font-size: 9.5px; font-family: 'Share Tech Mono', monospace; color: #94A3B8; white-space: nowrap; }
+.fc-temp { font-size: 25px; font-weight: 900; margin: 6px 0 4px 0; font-family: 'Share Tech Mono', monospace; }
 .fc-badge { font-size: 9.5px; font-weight: 800; font-family: 'Share Tech Mono', monospace; padding: 2px 7px; border-radius: 2px; display: inline-block; }
 
 .kpi-box {
@@ -66,8 +67,8 @@ header[data-testid="stHeader"] { background: transparent; }
     border-radius: 3px;
     margin-bottom: 10px;
 }
-.kpi-lbl { font-size: 9.5px; color: #94A3B8; font-family: 'Share Tech Mono', monospace; }
-.kpi-val { font-size: 20px; font-weight: 900; color: #FFFFFF; margin-top: 3px; }
+.kpi-lbl { font-size: 9.5px; color: #94A3B8; font-family: 'Share Tech Mono', monospace; letter-spacing: 0.8px; }
+.kpi-val { font-size: 19px; font-weight: 900; color: #FFFFFF; margin-top: 3px; }
 
 div.stButton > button {
     background-color: #121923 !important;
@@ -120,19 +121,31 @@ if "haccp_gemini_key" not in st.session_state:
 
 cfg = st.session_state["haccp_cfg"]
 
-# --- 2. MOTORE AI VOCALE MULTI-CLIP & OCR DISPLAY IN RAM ---
+# --- 2. TELEMETRIA METEO AMBIENTALE LOCALE (OPEN-METEO) ---
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_local_ambient_temp(lat_v, lon_v):
+    try:
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat_v}&longitude={lon_v}&current=temperature_2m,relative_humidity_2m&timezone=Europe%2FRome"
+        req = urllib.request.Request(url, headers={"User-Agent": "BEMASK-HACCP/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            d = json.loads(resp.read().decode("utf-8")).get("current", {})
+            return f"{d.get('temperature_2m', '--')}°C · UR {d.get('relative_humidity_2m', '--')}%"
+    except Exception:
+        return "TELEMETRIA LOCALE ATTIVA"
+
+# --- 3. MOTORE AI VOCALE MULTI-CLIP & OCR DISPLAY IN RAM ---
 def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
     clean_key = str(api_key).strip()
     if len(clean_key) < 15:
-        return None, "Inserisci la chiave Google AI Studio (AIzaSy...) nella scheda Configura o usa la griglia rapida."
+        return None, "Chiave Google AI Studio (AIzaSy...) mancante: inseriscila nei Secrets di Streamlit o nella Tab 3 (Configura Struttura)."
 
-    import base64
     b64_data = base64.b64encode(media_bytes).decode("utf-8")
     nomi_stazioni = [f"{s['id']}: {s['nome']}" for s in stazioni_list]
     prompt = (
         "Sei un ispettore HACCP. Ascolta questa nota vocale oppure leggi il display digitale del frigorifero/congelatore nella foto. "
         f"Abbina le temperature rilevate alle stazioni della struttura: {json.dumps(nomi_stazioni, ensure_ascii=False)}. "
-        "Nota: se l'operatore dice 'meno 19 e 2', il valore è -19.2. Aggiorna SOLO le stazioni effettivamente menzionate o visibili. "
+        "Nota: se l'operatore dice 'meno 19 e 2', il valore è -19.2; se dice 'tre e quattro', il valore è 3.4. "
+        "Aggiorna SOLO le stazioni effettivamente menzionate o visibili nella foto. "
         "Rispondi SOLO con un JSON valido in questo formato esatto: "
         "{\"rilevazioni\": [{\"id\": \"S01\", \"temp\": 3.4}]}"
     )
@@ -144,11 +157,12 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
             ]
         }]
     }
-    for ver, model in [("v1beta", "gemini-2.5-flash"), ("v1beta", "gemini-2.0-flash")]:
+    err_last = ""
+    for ver, model in [("v1beta", "gemini-2.5-flash"), ("v1beta", "gemini-2.0-flash"), ("v1", "gemini-2.0-flash")]:
         try:
             url = f"https://generativelanguage.googleapis.com/{ver}/models/{model}:generateContent?key={clean_key}"
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=18) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 raw = data["candidates"][0]["content"]["parts"][0]["text"]
                 clean_j = re.sub(r"```json|```", "", raw).strip()
@@ -158,20 +172,25 @@ def analyze_haccp_media_in_ram(media_bytes, mime_type, api_key, stazioni_list):
                 return json.loads(clean_j), None
         except Exception as e:
             err_last = str(e)
-    return None, f"Lettura AI non riuscita: {err_last}"
+    return None, f"Lettura AI non riuscita ({err_last})."
 
-# --- 3. HEADER FLUO CON GEOLOCALIZZAZIONE ---
-oggi_str = datetime.now().strftime("%d/%m/%Y · %H:%M")
+# --- 4. HEADER FLUO CON GEOLOCALIZZAZIONE ---
+MESI_IT = ["GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
+GIORNI_IT = ["LUNEDÌ", "MARTEDÌ", "MERCOLEDÌ", "GIOVEDÌ", "VENERDÌ", "SABATO", "DOMENICA"]
+oggi_dt = datetime.now()
+data_it_str = f"{GIORNI_IT[oggi_dt.weekday()]} {oggi_dt.day:02d} {MESI_IT[oggi_dt.month - 1]} {oggi_dt.year} · {oggi_dt.strftime('%H:%M')}"
+ambient_meteo = get_local_ambient_temp(cfg["lat"], cfg["lon"])
+
 st.markdown(f"""
 <div class="haccp-header">
     <div>
         <div class="h-title">◈ {cfg['struttura_nome']} // HACCP SENTINEL</div>
         <div class="h-sub">
-            STAZIONE: <strong style="color:#10B981;">{cfg['localita']}</strong> ({cfg['lat']:.3f}°N · {cfg['lon']:.3f}°E) | REG. CE 852/2004 · ZERO-TRUST RAM
+            STAZIONE: <strong style="color:#10B981;">{cfg['localita']}</strong> ({cfg['lat']:.3f}°N · {cfg['lon']:.3f}°E) | ESTERNO: <strong style="color:#F59E0B;">{ambient_meteo}</strong> | REG. CE 852/2004
         </div>
     </div>
-    <div style="font-family:'Share Tech Mono', monospace; font-size:13px; color:#F59E0B; font-weight:900;">
-        {oggi_str}
+    <div style="font-family:'Share Tech Mono', monospace; font-size:12.5px; color:#F59E0B; font-weight:900;">
+        {data_it_str}
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -183,13 +202,13 @@ tab_giro, tab_registro, tab_cfg = st.tabs([
 ])
 
 # ==============================================================================
-# TAB 1: GIRO CELLE CON VOCE MULTI-CLIP, FOTO DISPLAY & GRIGLIA SEMAFORO
+# TAB 1: GIRO CELLE CON VOCE MULTI-CLIP, FOTO POSTERIORE DISPLAY & SEMAFORO
 # ==============================================================================
 with tab_giro:
     top_t1, top_t2, top_t3 = st.columns([1.2, 1.2, 1.6])
     turno_sel = top_t1.selectbox("⏱️ Turno Normativo:", ["☀️ MATTINA · APERTURA", "🌙 SERA · CHIUSURA"])
     pin_op = top_t2.text_input("🔑 PIN Operatore (4 cifre):", type="password", placeholder="••••", max_chars=4)
-    operatore_nome = cfg["operatori"].get(pin_op.strip(), "OPERATORE NON IDENTIFICATO")
+    operatore_nome = cfg["operatori"].get(pin_op.strip(), "INSERISCI PIN (ES. 1024)")
     badge_op_col = "#10B981" if pin_op.strip() in cfg["operatori"] else "#F59E0B"
     top_t3.markdown(f"""
     <div class="kpi-box" style="border-left-color:{badge_op_col}; padding:8px 12px; margin-top:4px;">
@@ -198,13 +217,13 @@ with tab_giro:
     </div>
     """, unsafe_allow_html=True)
 
-    # Pannello cattura rapida: Nota Vocale Multi-Clip + Foto Display LED
     m_c1, m_c2 = st.columns(2)
     with m_c1:
         audio_clip = st.audio_input("🎙️ NOTA VOCALE MULTI-CLIP (Detta le temperature camminando)")
         if audio_clip is not None:
             if st.button("⚡ ELABORA CLIP VOCALE E COMPILA GRIGLIA", use_container_width=True):
-                res, err = analyze_haccp_media_in_ram(audio_clip.getvalue(), "audio/wav", st.session_state["haccp_gemini_key"], cfg["stazioni"])
+                with st.spinner("🤖 Analisi vocale in RAM..."):
+                    res, err = analyze_haccp_media_in_ram(audio_clip.getvalue(), "audio/wav", st.session_state["haccp_gemini_key"], cfg["stazioni"])
                 if res and "rilevazioni" in res:
                     agg = 0
                     for item in res["rilevazioni"]:
@@ -219,10 +238,11 @@ with tab_giro:
                     st.warning(err)
 
     with m_c2:
-        cam_led = st.camera_input("📸 FOTO DISPLAY FRIGO / ABBATTITORE (OCR LED)")
+        cam_led = st.file_uploader("📸 SCATTA FOTO DISPLAY FRIGO (FOTOCAMERA POSTERIORE)", type=["jpg", "jpeg", "png"], key="cam_led_rear")
         if cam_led is not None:
             if st.button("👁️ LEGGI DISPLAY LED CON VISION AI", use_container_width=True):
-                res, err = analyze_haccp_media_in_ram(cam_led.getvalue(), "image/jpeg", st.session_state["haccp_gemini_key"], cfg["stazioni"])
+                with st.spinner("👁️ Lettura ottica display LED in RAM..."):
+                    res, err = analyze_haccp_media_in_ram(cam_led.getvalue(), "image/jpeg", st.session_state["haccp_gemini_key"], cfg["stazioni"])
                 if res and "rilevazioni" in res:
                     for item in res["rilevazioni"]:
                         for s in cfg["stazioni"]:
@@ -274,7 +294,7 @@ with tab_giro:
 
     if st.button("🔏 FIRMA CON PIN E REGISTRA GIRO CELLE NEL REGISTRO ASL", use_container_width=True):
         if pin_op.strip() not in cfg["operatori"]:
-            st.error("Inserisci un PIN Operatore valido (es. 1024, 2048 o 3096) prima di firmare.")
+            st.error("Inserisci un PIN Operatore valido (1024, 2048 o 3096) prima di firmare.")
         else:
             record = {
                 "data": datetime.now().strftime("%Y-%m-%d"),
@@ -302,7 +322,6 @@ with tab_registro:
         log_json = json.dumps(st.session_state["haccp_log"], indent=2, ensure_ascii=False)
         st.download_button("💾 SALVA STORICO LOCALE (.JSON)", log_json, file_name=f"haccp_log_{datetime.now().strftime('%Y%m%d')}.json", mime="application/json", use_container_width=True)
     with r_c2:
-        # Generazione Foglio Stampa Ufficiale ASL (.HTML pronto per Ctrl+P -> PDF/Carta)
         righe_html = ""
         for r in st.session_state["haccp_log"]:
             det_str = " | ".join([f"{k}: <b>{v:+.1f}°C</b>" for k, v in r["dettaglio"].items()])
